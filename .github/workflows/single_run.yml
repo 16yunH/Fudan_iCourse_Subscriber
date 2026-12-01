@@ -16,6 +16,12 @@ on:
 permissions:
   contents: write
 
+# Keep database snapshots and writes serialized across all writer workflows.
+concurrency:
+  group: icourse-database
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   run:
     runs-on: ubuntu-latest
