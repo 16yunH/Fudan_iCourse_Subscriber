@@ -17,6 +17,7 @@ import time
 import traceback
 
 from src.runtime import config
+from src.runtime.email_delivery import send_pending_summaries
 from src.data.database import Database
 from src.api.emailer import Emailer
 from src.api.icourse import ICourseClient
@@ -199,36 +200,6 @@ def _drive_lectures(client: ICourseClient, db: Database,
             scheduler.audio_downloader.release(sub_id)
 
 
-def _send_email(emailer: Emailer | None, db: Database, reporter: Reporter,
-                email_items: list) -> None:
-    """Append any previously-processed-but-unsent lectures, then send."""
-    unsent = db.get_unsent_lectures()
-    if unsent:
-        seen_sub_ids = {item["sub_id"] for item in email_items}
-        for row in unsent:
-            if row["sub_id"] not in seen_sub_ids:
-                email_items.append({
-                    "sub_id": row["sub_id"],
-                    "course_title": row["course_title"],
-                    "sub_title": row["sub_title"],
-                    "date": row["date"],
-                    "summary": row["summary"],
-                })
-        reporter.email_recovered_unsent(len(unsent))
-
-    if not (emailer and email_items):
-        return
-    try:
-        reporter.email_summary(len(email_items))
-        if emailer.send(email_items):
-            db.mark_emailed_batch([item["sub_id"] for item in email_items])
-        else:
-            reporter.email_failed()
-    except Exception:
-        reporter.info("[Email] Failed to send:")
-        traceback.print_exc()
-
-
 def _crawl_semester_catalog(client: ICourseClient, db: Database,
                             reporter: Reporter) -> None:
     """Discover semesters on every run and fetch catalogs for new terms.
@@ -338,7 +309,8 @@ def run():
     finally:
         scheduler.shutdown()
 
-    _send_email(emailer, db, reporter, email_items)
+    if not send_pending_summaries(emailer, db, reporter, email_items):
+        raise RuntimeError("Course processing finished, but pending email delivery failed")
     reporter.run_footer()
 
 

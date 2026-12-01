@@ -1,0 +1,73 @@
+name: Resend Pending Notes
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: icourse-database
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  resend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install email and database dependencies
+        run: pip install requests pycryptodome pillow markdown pygments
+
+      - name: Run email delivery regression tests
+        run: python -m unittest discover -s test -p 'test_email_delivery.py' -v
+
+      - name: Restore saved notes
+        id: restore
+        env:
+          STUID: ${{ secrets.STUID }}
+          UISPSW: ${{ secrets.UISPSW }}
+        run: |
+          git fetch --depth=1 origin "+refs/heads/data:refs/remotes/origin/data"
+          git worktree add --detach "$RUNNER_TEMP/icourse-mail-data" origin/data
+          python scripts/db_shard.py reassemble \
+            "$RUNNER_TEMP/icourse-mail-data/data" "$RUNNER_TEMP/icourse-mail.db"
+
+      - name: Send pending notes in bounded messages
+        env:
+          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+        run: python -u scripts/resend_pending.py "$RUNNER_TEMP/icourse-mail.db"
+
+      - name: Persist successful deliveries
+        if: ${{ always() && steps.restore.outcome == 'success' }}
+        env:
+          STUID: ${{ secrets.STUID }}
+          UISPSW: ${{ secrets.UISPSW }}
+          SUBSCRIBED_COURSE_IDS: ${{ secrets.COURSE_IDS }}
+        run: |
+          python scripts/db_shard.py shard \
+            "$RUNNER_TEMP/icourse-mail.db" "$RUNNER_TEMP/icourse-mail-output"
+          MAIL_WORKTREE="$RUNNER_TEMP/icourse-mail-data"
+          rm -rf "$MAIL_WORKTREE/data"
+          cp -R "$RUNNER_TEMP/icourse-mail-output" "$MAIL_WORKTREE/data"
+          git -C "$MAIL_WORKTREE" add --all data
+          if git -C "$MAIL_WORKTREE" diff --cached --quiet; then
+            echo "No delivery state changes."
+            exit 0
+          fi
+          git -C "$MAIL_WORKTREE" config user.name "github-actions[bot]"
+          git -C "$MAIL_WORKTREE" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$MAIL_WORKTREE" commit -m "chore: record course email deliveries"
+          git -C "$MAIL_WORKTREE" push origin HEAD:refs/heads/data
+
+      - name: Remove temporary plaintext database
+        if: always()
+        run: rm -f "$RUNNER_TEMP/icourse-mail.db" "$RUNNER_TEMP/icourse-mail.db-wal" "$RUNNER_TEMP/icourse-mail.db-shm"

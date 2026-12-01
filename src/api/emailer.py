@@ -1,8 +1,10 @@
 import re
 import smtplib
+import ssl
 import time
-import uuid
+import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable
 import requests
 from io import BytesIO
 from PIL import Image
@@ -10,6 +12,8 @@ from collections import OrderedDict
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.image import MIMEImage
+from email.mime.application import MIMEApplication
+from email.policy import SMTP
 from html import escape
 from email.utils import formataddr
 from urllib.parse import quote
@@ -266,8 +270,8 @@ def _resolve_src(url: str, img_data: bytes | None,
                  cid_images: dict | None) -> str:
     """Return a CID reference if embedding, otherwise the original URL."""
     if cid_images is not None and img_data:
-        cid = f"latex-{uuid.uuid4().hex[:12]}"
-        cid_images[cid] = img_data
+        cid = "latex-" + hashlib.sha256(img_data).hexdigest()
+        cid_images.setdefault(cid, img_data)
         return f"cid:{cid}"
     return url
 
@@ -275,15 +279,82 @@ def _resolve_src(url: str, img_data: bytes | None,
 class Emailer:
     """Send course summary emails via QQ SMTP SSL."""
 
-    def __init__(self):
+    def __init__(self, max_message_bytes: int = 8 * 1024 * 1024):
+        if max_message_bytes <= 0:
+            raise ValueError("max_message_bytes must be positive")
         self.host = config.SMTP_HOST
         self.port = config.SMTP_PORT
         self.sender = config.SMTP_EMAIL
         self.password = config.SMTP_PASSWORD
         self.receiver = config.RECEIVER_EMAIL
+        self.max_message_bytes = max_message_bytes
 
-    def send(self, items: list[dict]) -> bool:
-        """Send a single email containing all lecture summaries.
+    def send(self, items: list[dict], *,
+             on_sent: Callable[[list[dict]], None] | None = None) -> bool:
+        """Send course summaries in bounded messages.
+
+        Each course is delivered separately and split further when the encoded
+        MIME payload is too large. ``on_sent`` runs immediately after each
+        successful message, so callers can persist partial delivery progress.
+        An oversized single lecture is delivered as a Markdown attachment.
+        """
+        courses: OrderedDict[str, list[dict]] = OrderedDict()
+        for item in items:
+            courses.setdefault(item["course_title"], []).append(item)
+        success = True
+        for lectures in courses.values():
+            if not self._send_batch(lectures, on_sent):
+                success = False
+        return success
+
+    def _deliver(self, message, items, on_sent) -> bool | None:
+        """Return None for a size rejection; False for other delivery failures."""
+        payload = message.as_bytes(policy=SMTP)
+        if len(payload) > self.max_message_bytes:
+            return None
+        try:
+            sent = self._send_payload(payload, str(message["Subject"]))
+        except smtplib.SMTPResponseException:
+            # _send_payload only propagates explicit message-size rejections.
+            return None
+        if sent and on_sent is not None:
+            # Keep persistence failures outside the SMTP retry loop.
+            on_sent(items)
+        return sent
+
+    def _send_batch(self, items, on_sent) -> bool:
+        result = self._deliver(self._build_message(items), items, on_sent)
+        if result is not None:
+            return result
+        if len(items) > 1:
+            middle = len(items) // 2
+            print(f"[Emailer] Splitting oversized message with {len(items)} lectures")
+            left = self._send_batch(items[:middle], on_sent)
+            right = self._send_batch(items[middle:], on_sent)
+            return left and right
+        print("[Emailer] Oversized lecture: sending complete notes as Markdown")
+        result = self._deliver(self._build_markdown_attachment(items[0]), items, on_sent)
+        if result is None:
+            print("[Emailer] Markdown attachment also exceeds the message limit")
+            return False
+        return result
+
+    def _build_markdown_attachment(self, item):
+        message = MIMEMultipart("mixed")
+        message["Subject"] = f"[FiCS] {item['course_title']} — {item['sub_title']}（Markdown）"
+        message["From"] = formataddr(("iCourse Subscriber", self.sender))
+        message["To"] = self.receiver
+        message.attach(MIMEText(
+            "本节笔记的公式图片较多，完整内容已作为 Markdown 附件发送。",
+            "plain", "utf-8",
+        ))
+        attachment = MIMEApplication(item["summary"].encode("utf-8"), "octet-stream")
+        attachment.add_header("Content-Disposition", "attachment", filename="lecture-notes.md")
+        message.attach(attachment)
+        return message
+
+    def _build_message(self, items: list[dict]):
+        """Build one email containing the supplied lecture summaries.
 
         LaTeX formulas are rendered as PNG images and embedded directly into
         the email via CID attachments, so they display on all clients
@@ -299,11 +370,8 @@ class Emailer:
                                an inline 更新 badge per affected lecture.
 
         Returns:
-            True if email was sent successfully, False otherwise.
+            A MIME message ready for size checking and delivery.
         """
-        if not items:
-            return True
-
         any_update = any(item.get("is_update") for item in items)
 
         # Group by course (preserve insertion order)
@@ -406,16 +474,37 @@ class Emailer:
 
         if cid_images:
             print(f"[Emailer] Embedded {len(cid_images)} LaTeX images as CID")
+        return msg
 
+    def _send_payload(self, payload: bytes, subject: str) -> bool:
         # Retry with exponential backoff
         for attempt in range(3):
+            accepted = False
             try:
-                with smtplib.SMTP_SSL(self.host, self.port) as server:
+                with smtplib.SMTP_SSL(
+                    self.host, self.port, timeout=60,
+                    context=ssl.create_default_context(),
+                ) as server:
                     server.login(self.sender, self.password)
-                    server.sendmail(self.sender, self.receiver, msg.as_string())
+                    refused = server.sendmail(self.sender, self.receiver, payload)
+                    if refused:
+                        raise smtplib.SMTPRecipientsRefused(refused)
+                    accepted = True
                 print(f"[Emailer] Sent: {subject}")
                 return True
             except Exception as e:
+                if accepted:
+                    # A failed QUIT must not resend a message already accepted.
+                    print(f"[Emailer] Sent: {subject} (connection closed after acceptance)")
+                    return True
+                if isinstance(e, smtplib.SMTPResponseException) and e.smtp_code == 552:
+                    error = e.smtp_error
+                    error = error.decode(errors="replace") if isinstance(error, bytes) else str(error)
+                    if any(text in error.lower() for text in (
+                        "message too large", "message size", "too big", "exceeds size",
+                    )):
+                        print("[Emailer] Server rejected message size; splitting")
+                        raise
                 print(f"[Emailer] Attempt {attempt + 1}/3 failed: {e}")
                 if attempt < 2:
                     time.sleep(2 ** attempt)
