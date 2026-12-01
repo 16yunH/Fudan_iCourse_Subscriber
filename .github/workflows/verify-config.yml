@@ -1,0 +1,98 @@
+name: Verify Configuration
+
+on:
+  workflow_dispatch:
+    inputs:
+      send_test_email:
+        description: "Send a configuration test email to RECEIVER_EMAIL"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify DeepSeek model access
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          python - <<'PYCODE'
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+          if not key:
+              raise SystemExit("DEEPSEEK_API_KEY is missing")
+          payload = {
+              "model": "deepseek-v4-flash",
+              "messages": [{"role": "user", "content": "Reply with OK only."}],
+              "thinking": {"type": "disabled"},
+              "max_tokens": 16,
+              "stream": False,
+          }
+          request = urllib.request.Request(
+              "https://api.deepseek.com/v1/chat/completions",
+              data=json.dumps(payload).encode(),
+              headers={"Content-Type": "application/json", "Authorization": "Bearer " + key},
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  result = json.load(response)
+          except urllib.error.HTTPError as error:
+              raise SystemExit("DeepSeek returned HTTP " + str(error.code)) from None
+          except (urllib.error.URLError, TimeoutError):
+              raise SystemExit("DeepSeek connection failed or timed out") from None
+          content = (result.get("choices") or [{}])[0].get("message", {}).get("content")
+          if not isinstance(content, str) or not content.strip():
+              raise SystemExit("DeepSeek did not return a text response")
+          print("DeepSeek model access verified; a text response was received.")
+          PYCODE
+
+      - name: Verify SMTP and optionally send a test email
+        if: always()
+        env:
+          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
+          SEND_TEST_EMAIL: ${{ inputs.send_test_email }}
+        run: |
+          python - <<'PYCODE'
+          import os
+          import smtplib
+          import ssl
+          from email.message import EmailMessage
+
+          for name in ("SMTP_EMAIL", "SMTP_PASSWORD", "RECEIVER_EMAIL"):
+              if not os.environ.get(name, "").strip():
+                  raise SystemExit(name + " is missing")
+          sender = os.environ["SMTP_EMAIL"].strip()
+          receiver = os.environ["RECEIVER_EMAIL"].strip()
+          try:
+              with smtplib.SMTP_SSL("smtp.qq.com", 465, timeout=30, context=ssl.create_default_context()) as smtp:
+                  smtp.login(sender, os.environ["SMTP_PASSWORD"])
+                  print("SMTP login verified.", flush=True)
+                  if os.environ.get("SEND_TEST_EMAIL", "").lower() == "true":
+                      message = EmailMessage()
+                      message["From"] = sender
+                      message["To"] = receiver
+                      message["Subject"] = "[iCourse] 邮件配置验证"
+                      message.set_content("这是一封 iCourse Subscriber 配置验证邮件。\n\n收到它说明 SMTP 发信链路已经打通。你的六门课程订阅已配置，课程笔记将在课程处理成功后发送。\n")
+                      refused = smtp.send_message(message)
+                      if refused:
+                          raise SystemExit("SMTP refused the test email recipient")
+                      print("SMTP accepted the configuration test email.", flush=True)
+          except smtplib.SMTPAuthenticationError as error:
+              raise SystemExit("SMTP authentication failed; code=" + str(error.smtp_code)) from None
+          except (smtplib.SMTPException, OSError) as error:
+              raise SystemExit("SMTP check failed: " + type(error).__name__) from None
+          PYCODE
