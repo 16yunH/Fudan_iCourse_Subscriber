@@ -497,6 +497,7 @@ class Emailer:
                 self.host, self.port, timeout=60,
                 context=ssl.create_default_context(),
             )
+            print("[Emailer] SMTP TLS connection established; authenticating")
             self._smtp.login(self.sender, self.password)
             print("[Emailer] SMTP session authenticated")
         return self._smtp
