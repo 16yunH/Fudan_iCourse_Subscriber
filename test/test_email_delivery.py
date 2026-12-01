@@ -36,6 +36,7 @@ class SizeLimitedSMTP:
         self.limit = limit
         self.attempts = []
         self.delivered = []
+        self.sent_at = []
         self.fail_on = set()
         self.quit_error = False
 
@@ -43,9 +44,16 @@ class SizeLimitedSMTP:
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        if self.quit_error and exc_type is None:
-            raise smtplib.SMTPServerDisconnected("Connection closed after DATA")
+        if exc_type is None:
+            self.quit()
         return False
+
+    def quit(self):
+        if self.quit_error:
+            raise smtplib.SMTPServerDisconnected("Connection closed after DATA")
+
+    def close(self):
+        pass
 
     def login(self, sender, password):
         pass
@@ -58,6 +66,7 @@ class SizeLimitedSMTP:
         if any(marker in plain_text(payload) for marker in self.fail_on):
             raise smtplib.SMTPDataError(451, b"Temporary delivery failure")
         self.delivered.append(payload)
+        self.sent_at.append(emailer.time.monotonic())
         return {}
 
 
@@ -69,7 +78,7 @@ class EmailDeliveryTests(unittest.TestCase):
         self.mailer.password = "synthetic-password"
         self.mailer.receiver = "receiver@example.test"
         self.mailer.max_message_bytes = self.smtp.limit
-        self.enterContext(patch.object(emailer.smtplib, "SMTP_SSL", return_value=self.smtp))
+        self.smtp_factory = self.enterContext(patch.object(emailer.smtplib, "SMTP_SSL", return_value=self.smtp))
         self.enterContext(patch.object(emailer.time, "sleep"))
         self.enterContext(patch.object(emailer, "_prefetch_latex_images"))
         self.enterContext(patch.object(emailer, "_fetch_latex_image", side_effect=self.image))
@@ -93,6 +102,34 @@ class EmailDeliveryTests(unittest.TestCase):
         self.assertTrue(self.mailer.send([lecture("FIRST"), lecture("SECOND")]))
         self.assertEqual(len(self.smtp.delivered), 2)
         self.assertEqual(len(self.smtp.attempts), 3)
+
+    def test_split_digest_reuses_authenticated_session(self):
+        connections = 0
+
+        def connect(*args, **kwargs):
+            nonlocal connections
+            connections += 1
+            if connections > 1:
+                raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+            return self.smtp
+
+        self.smtp_factory.side_effect = connect
+        self.assertTrue(self.mailer.send([lecture("FIRST"), lecture("SECOND")]))
+        self.assertEqual(connections, 1)
+        self.assertEqual(len(self.smtp.delivered), 2)
+
+    def test_successive_messages_are_paced(self):
+        clock = [100.0]
+        self.enterContext(patch.object(emailer.time, "monotonic", side_effect=lambda: clock[0]))
+        self.enterContext(patch.object(emailer.time, "sleep", side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)))
+        self.assertTrue(self.mailer.send([lecture("FIRST"), lecture("SECOND")]))
+        self.assertGreaterEqual(self.smtp.sent_at[1] - self.smtp.sent_at[0], 5.0)
+
+    def test_connection_outage_stops_remaining_batches(self):
+        self.smtp_factory.side_effect = smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+        self.assertFalse(self.mailer.send([lecture("FIRST"), lecture("SECOND")]))
+        self.assertEqual(self.smtp_factory.call_count, 3)
+        self.assertEqual(self.smtp.delivered, [])
 
     def test_repeated_formulas_share_an_attachment_and_remain_readable(self):
         items = [lecture("FIRST"), lecture("SECOND")]

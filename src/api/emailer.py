@@ -279,15 +279,22 @@ def _resolve_src(url: str, img_data: bytes | None,
 class Emailer:
     """Send course summary emails via QQ SMTP SSL."""
 
-    def __init__(self, max_message_bytes: int = 8 * 1024 * 1024):
+    def __init__(self, max_message_bytes: int = 8 * 1024 * 1024,
+                 min_send_interval: float = 5.0):
         if max_message_bytes <= 0:
             raise ValueError("max_message_bytes must be positive")
+        if min_send_interval < 0:
+            raise ValueError("min_send_interval must be non-negative")
         self.host = config.SMTP_HOST
         self.port = config.SMTP_PORT
         self.sender = config.SMTP_EMAIL
         self.password = config.SMTP_PASSWORD
         self.receiver = config.RECEIVER_EMAIL
         self.max_message_bytes = max_message_bytes
+        self.min_send_interval = min_send_interval
+        self._smtp = None
+        self._smtp_unavailable = False
+        self._last_send_at = None
 
     def send(self, items: list[dict], *,
              on_sent: Callable[[list[dict]], None] | None = None) -> bool:
@@ -302,10 +309,16 @@ class Emailer:
         for item in items:
             courses.setdefault(item["course_title"], []).append(item)
         success = True
-        for lectures in courses.values():
-            if not self._send_batch(lectures, on_sent):
-                success = False
-        return success
+        self._smtp_unavailable = False
+        try:
+            for lectures in courses.values():
+                if not self._send_batch(lectures, on_sent):
+                    success = False
+                if self._smtp_unavailable:
+                    break
+            return success
+        finally:
+            self._close_smtp()
 
     def _deliver(self, message, items, on_sent) -> bool | None:
         """Return None for a size rejection; False for other delivery failures."""
@@ -323,6 +336,8 @@ class Emailer:
         return sent
 
     def _send_batch(self, items, on_sent) -> bool:
+        if self._smtp_unavailable:
+            return False
         result = self._deliver(self._build_message(items), items, on_sent)
         if result is not None:
             return result
@@ -476,27 +491,46 @@ class Emailer:
             print(f"[Emailer] Embedded {len(cid_images)} LaTeX images as CID")
         return msg
 
+    def _connection(self):
+        if self._smtp is None:
+            self._smtp = smtplib.SMTP_SSL(
+                self.host, self.port, timeout=60,
+                context=ssl.create_default_context(),
+            )
+            self._smtp.login(self.sender, self.password)
+            print("[Emailer] SMTP session authenticated")
+        return self._smtp
+
+    def _close_smtp(self, graceful=True):
+        server, self._smtp = self._smtp, None
+        if server is None:
+            return
+        try:
+            if graceful:
+                server.quit()
+        except (smtplib.SMTPException, OSError):
+            # QUIT happens after messages have already been acknowledged.
+            pass
+        finally:
+            server.close()
+
     def _send_payload(self, payload: bytes, subject: str) -> bool:
-        # Retry with exponential backoff
         for attempt in range(3):
-            accepted = False
+            phase = "connect/login"
             try:
-                with smtplib.SMTP_SSL(
-                    self.host, self.port, timeout=60,
-                    context=ssl.create_default_context(),
-                ) as server:
-                    server.login(self.sender, self.password)
-                    refused = server.sendmail(self.sender, self.receiver, payload)
-                    if refused:
-                        raise smtplib.SMTPRecipientsRefused(refused)
-                    accepted = True
+                if self._last_send_at is not None:
+                    delay = self.min_send_interval - (time.monotonic() - self._last_send_at)
+                    if delay > 0:
+                        time.sleep(delay)
+                server = self._connection()
+                phase = "submit"
+                refused = server.sendmail(self.sender, self.receiver, payload)
+                if refused:
+                    raise smtplib.SMTPRecipientsRefused(refused)
+                self._last_send_at = time.monotonic()
                 print(f"[Emailer] Sent: {subject}")
                 return True
             except Exception as e:
-                if accepted:
-                    # A failed QUIT must not resend a message already accepted.
-                    print(f"[Emailer] Sent: {subject} (connection closed after acceptance)")
-                    return True
                 if isinstance(e, smtplib.SMTPResponseException) and e.smtp_code == 552:
                     error = e.smtp_error
                     error = error.decode(errors="replace") if isinstance(error, bytes) else str(error)
@@ -505,9 +539,14 @@ class Emailer:
                     )):
                         print("[Emailer] Server rejected message size; splitting")
                         raise
-                print(f"[Emailer] Attempt {attempt + 1}/3 failed: {e}")
+                self._close_smtp(graceful=False)
+                print(f"[Emailer] Attempt {attempt + 1}/3 failed during {phase}: {e}")
                 if attempt < 2:
-                    time.sleep(2 ** attempt)
+                    # Avoid repeated rapid authentication after a disconnect.
+                    delay = (30, 60)[attempt] if phase == "connect/login" else (5, 20)[attempt]
+                    time.sleep(delay)
+                elif phase == "connect/login":
+                    self._smtp_unavailable = True
 
         print("[Emailer] All send attempts failed.")
         return False
