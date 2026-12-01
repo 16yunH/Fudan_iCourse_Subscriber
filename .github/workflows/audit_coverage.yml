@@ -1,0 +1,62 @@
+name: Audit Course Coverage
+
+on:
+  workflow_dispatch:
+    inputs:
+      since:
+        description: "First teaching day (YYYY-MM-DD)"
+        type: string
+        default: "2026-09-07"
+      through:
+        description: "Last day to audit; leave empty for today in Shanghai"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: icourse-coverage-audit
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install read-only audit dependencies
+        run: |
+          pip install requests pycryptodome
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+      - name: Test coverage measurements
+        run: python -m unittest discover -s test -p 'test_coverage_audit.py' -v
+      - name: Restore encrypted database snapshot
+        env:
+          STUID: ${{ secrets.STUID }}
+          UISPSW: ${{ secrets.UISPSW }}
+        run: |
+          git fetch --depth=1 origin "+refs/heads/data:refs/remotes/origin/data"
+          git worktree add --detach "$RUNNER_TEMP/icourse-audit-data" origin/data
+          python scripts/db_shard.py reassemble \
+            "$RUNNER_TEMP/icourse-audit-data/data" "$RUNNER_TEMP/icourse-audit.db"
+      - name: Compare platform lectures, stored notes and delivery markers
+        env:
+          StuId: ${{ secrets.STUID }}
+          UISPsw: ${{ secrets.UISPSW }}
+          UIS_TOTP_SECRET: ${{ secrets.UIS_TOTP_SECRET }}
+          COURSE_IDS: ${{ secrets.COURSE_IDS }}
+          AUDIT_SINCE: ${{ inputs.since }}
+          AUDIT_THROUGH: ${{ inputs.through }}
+        run: |
+          args=("$RUNNER_TEMP/icourse-audit.db" --since "$AUDIT_SINCE")
+          if [ -n "$AUDIT_THROUGH" ]; then args+=(--through "$AUDIT_THROUGH"); fi
+          python -u scripts/audit_coverage.py "${args[@]}"
+      - name: Remove temporary plaintext database
+        if: always()
+        run: rm -f "$RUNNER_TEMP/icourse-audit.db" "$RUNNER_TEMP/icourse-audit.db-wal" "$RUNNER_TEMP/icourse-audit.db-shm"
