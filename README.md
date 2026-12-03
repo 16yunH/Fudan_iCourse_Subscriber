@@ -44,7 +44,9 @@
 | `SMTP_PASSWORD` | ✅ | QQ 邮箱 SMTP **授权码**（不是登录密码） | `abcdefghijklmnop` |
 | `RECEIVER_EMAIL` | ✅ | 接收摘要邮件的邮箱 | `you@m.fudan.edu.com` |
 
-> 至少配置一个 LLM API Key（DASHSCOPE、DEEPSEEK 或 GEMINI）。程序按配置顺序自动回退尝试。如果需要选择其他的LLM供应商，可以在`src\runtime\config.py`路径下自定义供应商。
+> 至少配置一个 LLM API Key（DASHSCOPE、DEEPSEEK 或 GEMINI）。程序按配置顺序自动回退尝试。如需自定义服务地址，可设置对应的 `DASHSCOPE_BASE_URL`、`DEEPSEEK_BASE_URL` 或 `GEMINI_BASE_URL` Secret，留空时使用默认地址。
+
+添加其他供应商时，在 `src/runtime/config.py` 的 `MODEL_PROVIDERS` 中配置，并在 `.github/workflows/check.yml` 和 `single_run.yml` 的 `Run.env` 中逐个绑定对应 Secret，例如 `CUSTOM_API_KEY: ${{ secrets.CUSTOM_API_KEY }}`。工作流只传入明确列出的凭据，不读取整个 Secrets 集合。可用 `python -m unittest discover -s test -p 'test_workflow_credentials.py'` 检查绑定是否完整（测试依赖见 `test/requirements.txt`）。
 
 #### 配置动态口令二次验证（TOTP）
 
